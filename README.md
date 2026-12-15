@@ -6,7 +6,7 @@ mttool 是一个 C++17 头文件库集合，包含以下组件：
 
 自封装的单头文件工具库，包含：
 
-- **ThreadPool.h** — 线程池，用于高效管理任务队列和线程资源
+- **ThreadPool.h** — 线程池，用于高效管理任务队列和线程资源；`Shutdown(false)` 丢弃未开始任务时其 future 抛 `std::future_error`（`broken_promise`），`Wait()` / `Shutdown()` 不能在工作线程内调用
 - **ThreadTimer.h** — 线程定时器，支持定时任务调度
 - **TimeTicker.h** — 时间计时类，用于高精度时间测量
 - **onceToken.h** — 一次性执行令牌

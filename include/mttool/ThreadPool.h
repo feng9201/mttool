@@ -107,23 +107,40 @@ public:
         return m_threads.size() - m_busy;
     }
 
-    // 等到队列空且没有任务在执行。不要在任务内部调用，会自等。
+    // 队列为空且没有任务在执行时返回 true（不阻塞）。
+    bool IsIdle() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_tasks.empty() && m_busy == 0;
+    }
+
+    // 等到队列空且没有任务在执行。工作线程内调用会抛 std::logic_error。
     void Wait() {
+        if (currentWorkerPool() == this) {
+            throw std::logic_error("mttool::ThreadPool: Wait cannot be called from a pool worker");
+        }
         std::unique_lock<std::mutex> lock(m_mutex);
         m_idleCv.wait(lock, [this] { return m_tasks.empty() && m_busy == 0; });
     }
 
-    // drain = true 跑完剩余任务，false 直接丢弃。返回 false 表示已经停止过。
-    // 不要在任务内部调用，会 join 自己。
+    // drain = true 跑完剩余任务，false 丢弃队列中尚未开始的任务，其 future
+    // get() 会抛 std::future_error（broken_promise）；正在执行的任务仍会跑完。
+    // 返回 false 表示已经停止过。工作线程内调用会抛 std::logic_error。
     bool Shutdown(bool drain = true) {
+        if (currentWorkerPool() == this) {
+            throw std::logic_error("mttool::ThreadPool: Shutdown cannot be called from a pool worker");
+        }
+        std::deque<std::function<void()>> discarded;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_shutdown) return false;
-            if (!drain) m_tasks.clear();
+            if (!drain) discarded.swap(m_tasks);
             m_shutdown = true;
             m_closed = true;
         }
         m_cv.notify_all();
+        m_idleCv.notify_all();
+        // 在锁外销毁被丢弃任务的闭包，避免其析构回调线程池时死锁。
+        discarded.clear();
         for (std::thread& thread : m_threads) {
             if (thread.joinable()) thread.join();
         }
@@ -131,13 +148,22 @@ public:
     }
 
 private:
+    static ThreadPool*& currentWorkerPool() {
+        static thread_local ThreadPool* pool = nullptr;
+        return pool;
+    }
+
     void WorkerLoop() {
+        currentWorkerPool() = this;
         for (;;) {
             std::function<void()> task;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_cv.wait(lock, [this] { return m_shutdown || !m_tasks.empty(); });
-                if (m_shutdown && m_tasks.empty()) return;
+                if (m_shutdown && m_tasks.empty()) {
+                    currentWorkerPool() = nullptr;
+                    return;
+                }
                 task = std::move(m_tasks.front());
                 m_tasks.pop_front();
                 ++m_busy;
@@ -163,8 +189,10 @@ private:
     bool m_shutdown = false;
 };
 
-inline ThreadPool& PoolInstance(std::size_t threadCount = ThreadPool::DefaultThreadCount()) {
-    static ThreadPool pool(threadCount);
+// 进程级默认线程池，固定使用 DefaultThreadCount() 个线程；
+// 需要自定义线程数时请直接构造 ThreadPool。
+inline ThreadPool& PoolInstance() {
+    static ThreadPool pool;
     return pool;
 }
 
