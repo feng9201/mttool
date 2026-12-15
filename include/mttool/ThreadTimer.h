@@ -1,317 +1,198 @@
-#ifndef _THREAD_TIMER__H_
-#define _THREAD_TIMER__H_
+#ifndef SIGM_SBDC_THREAD_TIMER_H
+#define SIGM_SBDC_THREAD_TIMER_H
 
-#include <assert.h>
-#include <atomic>
 #include <chrono>
-#include <functional>
 #include <condition_variable>
+#include <functional>
+#include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
-/*
-// 线程定时器 example
-ThreadTimer ttm;
-
-std::cout << "start thread \n" << std::endl;
-ttm.startThread(400);
-
-// test delay timer
-std::cout << "start delay timer 5 2 \n" << std::endl;
-int timer1 = ttm.startTimer(5000, 2000, [](void*) {
-        std::cout << "delay timer 5 2 \n" << std::endl;
-
-});
-
-// test normal timer
-std::cout << "start normal timer 0 1 \n" << std::endl;
-int timer2 = ttm.startTimer(0, 1000, [](void*) {
-        std::cout << "normal timer 0 1 \n" << std::endl;
-});
-
-std::this_thread::sleep_for(std::chrono::seconds(20));
-
-
-ttm.stopTimer(timer1);
-std::cout << "stop delay timer 5 2 \n" << std::endl;
-
-std::this_thread::sleep_for(std::chrono::seconds(5));
-
-ttm.stopTimer(timer2);
-std::cout << "stop normal timer 0 1 \n" << std::endl;
-
-ttm.stopThread();
-std::cout << "stop thread \n" << std::endl;
-
-std::cout << "success \n" << std::endl;
-*/
-
-// Conversion factor from 1ms to 1us.
-#define MICROSECONDS_PER_MILLISECOND 1000
-
-/**
- *@brief 单线程定时器，支持多定时器
- *		 定时器不可做耗时任务
- */
+// One thread serves all timers. Callbacks must be short and must not stop or
+// destroy this service. Serialize service start/stop; timer operations are safe
+// from other threads and from callbacks. Cancellation does not join an already
+// selected callback: users must invalidate their own callback state on teardown.
 class ThreadTimer {
  public:
-  enum {
-    INVALID_TIMER_ID = -1,
-  };
+  enum { INVALID_TIMER_ID = -1 };
+  ThreadTimer() = default;
+  ThreadTimer(const ThreadTimer&) = delete;
+  ThreadTimer& operator=(const ThreadTimer&) = delete;
+  ~ThreadTimer() { stopThread(); }
 
- public:
-  ThreadTimer() {
-  }
-  ~ThreadTimer() {
-  }
-
-  /**
-   * @brief 启动定时器线程
-   * @param [in] tict 单位ms
-   *         定时触发周期，决定定时器最小精度
-   */
-  void startThread(int tick, std::function<void()> onThreadStart = nullptr,
-                   std::function<void()> onThreadStop = nullptr) {
-    if (m_timerThread) {
-      return;
-    }
-    m_quitFlag = false;
-    m_onThreadStart = onThreadStart;
-    m_onThreadStop = onThreadStop;
-    if (tick <= 0) {
-      tick = 500;
-    }
-    m_tick = std::chrono::microseconds(tick * MICROSECONDS_PER_MILLISECOND);
-    m_timerThread = new std::thread(&ThreadTimer::threadProc, this);
+  // Legacy tick is accepted for source compatibility, but no longer quantizes
+  // timers. Scheduling uses each timer's absolute steady-clock deadline.
+  void startThread(int /*tick*/ = 500, std::function<void()> onStart = nullptr,
+                   std::function<void()> onStop = nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (running_) return;
+    stopping_ = false;
+    thread_ = std::thread([this, onStart, onStop] {
+      invoke(onStart);
+      run();
+      invoke(onStop);
+    });
+    running_ = true;
   }
 
-  /**
-   * @brief 停止定时器线程(不能在定时器回调中调用)
-   */
   void stopThread() {
-    if (!m_timerThread) {
-      return;
-    }
-
-    m_quitFlag = true;
-
+    std::thread worker;
     {
-      std::unique_lock<std::mutex> lock(m_waitCondMutex);
-      m_waitCond.notify_one();
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!thread_.joinable()) return;
+      if (thread_.get_id() == std::this_thread::get_id())
+        throw std::logic_error("ThreadTimer cannot stop itself");
+      stopping_ = true;
+      worker = std::move(thread_);
     }
-
-    m_timerThread->join();
-    delete m_timerThread;
-    m_timerThread = nullptr;
+    ready_.notify_one();
+    worker.join();
+    std::lock_guard<std::mutex> lock(mutex_);
+    running_ = false;
   }
 
-  /**
-   * @brief reset tick after startThread
-   * @param [in] tict ms
-   */
-  void setTick(int tick) {
-    if (tick <= 0) {
-      tick = 500;
-    }
-    m_tick = std::chrono::microseconds(tick * MICROSECONDS_PER_MILLISECOND);
-  }
+  // Compatibility no-op. Change timer intervals by canceling/re-registering.
+  void setTick(int /*tick*/) {}
 
   bool IsThreadRuning() const {
-    return m_timerThread;
+    std::lock_guard<std::mutex> lock(mutex_);
+    return running_ && !stopping_;
   }
 
-  /**
-   * @brief 启动定时器
-   * @param [in] delay
-   *         延时启动时间，单位ms
-   * @param [in] interval
-   *         定时器触发间隔，单位ms
-   * @param [in] cb
-   *         定时器回调函数
-   * @param [in] params
-   *         定时器回调函数参数
-   * @param [in] bSingleShot
-   *         是否单次触发
-   * @return
-   *        -1: 失败
-   *     other: 定时器id
-   */
-  int startTimer(int delay, int interval,  std::function<void(void*)> cb, 
-    void* params = nullptr, bool bSingleShot = false) {
-    if (!m_timerThread || delay < 0 || interval <= 0 || !cb) {
+  int startTimer(int delay, int interval, std::function<void(void*)> cb,
+                 void* params = nullptr, bool singleShot = false) {
+    if (delay < 0 || interval <= 0 || !cb) return INVALID_TIMER_ID;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!running_ || stopping_ || nextId_ == std::numeric_limits<int>::max())
       return INVALID_TIMER_ID;
-    }
-    std::unique_lock<std::mutex> lock(m_waitCondMutex);
-    int timerID = m_timerID++;
-    if (m_timerID >= 999999) {
-      assert(0);
-      return INVALID_TIMER_ID;
-    }
-    // 使用 shared_ptr 持有 TimerNode，避免回调中 startTimer/stopTimer 触发
-    // vector 扩容，导致 tick() 中 outTimers 持有的裸指针失效(UAF)
-    auto node = std::make_shared<TimerNode>(timerID, delay, interval, cb, params);
-    node->m_singleShot = bSingleShot;
-
-    m_timers.push_back(node);
-    return timerID;
+    const int id = nextId_++;
+    auto node = std::make_shared<Node>();
+    node->id = id;
+    node->interval = std::chrono::milliseconds(interval);
+    node->next = Clock::now() + std::chrono::milliseconds(delay ? delay : interval);
+    node->callback = [cb = std::move(cb), params] { cb(params); };
+    node->singleShot = singleShot;
+    timers_.emplace(id, std::move(node));
+    lock.unlock();
+    ready_.notify_one(); // Empty wait, or a newly earlier deadline.
+    return id;
   }
-  
+
   void singleShot(int interval, std::function<void(void*)> cb, void* params = nullptr) {
-    startTimer(0, interval, cb, params, true); 
+    startTimer(0, interval, std::move(cb), params, true);
   }
 
-  /**
-   * @brief 停止定时器
-   * @param [in] id
-   *         定时器id
-   */
+  bool isActive(int id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return running_ && !stopping_ && timers_.find(id) != timers_.end();
+  }
+
   void stopTimer(int id) {
-    if (!m_timerThread || id < 0 || id > 999999) {
-      return;
+    std::shared_ptr<Node> removed;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto found = timers_.find(id);
+      if (found == timers_.end()) return;
+      removed = std::move(found->second);
+      removed->active = false;
+      timers_.erase(found);
     }
-    if (std::this_thread::get_id() == m_timerThread->get_id()) {
-      std::unique_lock<std::mutex> lock(m_waitCondMutex);
-      for (auto& node : m_timers) {
-        if (node->m_id == id) {
-          node->m_deleteLater = true;
-          break;
-        }
-      }
-    } else {
-      std::unique_lock<std::mutex> lockOut(m_outTimersMutex);
-      std::unique_lock<std::mutex> lock(m_waitCondMutex);
-      for (auto& node : m_timers) {
-        if (node->m_id == id) {
-          node->m_deleteLater = true;
-          break;
-        }
-      }
-    }
+    ready_.notify_one(); // Recompute if the earliest timer was canceled.
+    // Callback captures may run destructors; release them outside our lock.
   }
 
-  /**
-   * @brief 停止定时器
-   * @param [in] id
-   *         定时器id
-   */
   void stopAllTimer() {
-    if (!m_timerThread) {
-      return;
+    decltype(timers_) removed;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (auto& item : timers_) item.second->active = false;
+      removed.swap(timers_);
     }
-    if (std::this_thread::get_id() == m_timerThread->get_id()) {
-      std::unique_lock<std::mutex> lock(m_waitCondMutex);
-      for (auto& node : m_timers) {
-        node->m_deleteLater = true;
-      }
-    } else {
-      std::unique_lock<std::mutex> lockOut(m_outTimersMutex);
-      std::unique_lock<std::mutex> lock(m_waitCondMutex);
-      for (auto& node : m_timers) {
-        node->m_deleteLater = true;
-      }
-    }
+    ready_.notify_one();
   }
 
- protected:
-  class TimerNode {
-   public:
-    TimerNode(int id, int delay, int interval, std::function<void(void*)> cb, void* params = nullptr)
-        : m_interval(std::chrono::microseconds(interval * MICROSECONDS_PER_MILLISECOND)),
-        m_id(id), m_cb(cb), m_userData(params) {
-      if (delay == 0) {
-        m_expire = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() +
-                                                                           m_interval);
-      } else {
-        m_expire = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() +
-                                                                           std::chrono::microseconds(delay * MICROSECONDS_PER_MILLISECOND));
-      }
-    }
-
-   public:
-    std::chrono::time_point<std::chrono::steady_clock, std::chrono::microseconds> m_expire;
-    std::chrono::microseconds m_interval = std::chrono::microseconds(0);
-    int m_id;
-    std::function<void(void*)> m_cb = nullptr;
-    void* m_userData = nullptr;
-    bool m_deleteLater = false;
-    bool m_singleShot = false;
+ private:
+  using Clock = std::chrono::steady_clock;
+  struct Node {
+    int id{};
+    Clock::time_point next;
+    Clock::duration interval{}; // Preserve the clock's native precision.
+    std::function<void()> callback;
+    bool active{true}, singleShot{false};
   };
 
-  void threadProc() {
-    if (m_onThreadStart) {
-      m_onThreadStart();
-    }
-    while (!m_quitFlag) {
-      tick();
-      {
-        std::unique_lock<std::mutex> lock(m_waitCondMutex);
-        std::chrono::microseconds realTick = m_tick - (m_consume % m_tick);
-        m_waitCond.wait_for(lock, realTick);
-      }
-    }
-    m_timers.clear();
-    if (m_onThreadStop) {
-      m_onThreadStop();
-    }
+  static void invoke(const std::function<void()>& callback) noexcept {
+    // A failing client callback must not terminate the timer thread. Clients
+    // that need diagnostics should log exceptions in their own callback.
+    try { if (callback) callback(); } catch (...) {}
   }
 
- private:
-  void tick() {
-    std::chrono::time_point<std::chrono::steady_clock, std::chrono::microseconds> curStart;
-    curStart = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::steady_clock::now());
-
-    // outTimers 持有 shared_ptr 拷贝，即使 m_timers 在回调中扩容，
-    // TimerNode 对象本身不会被释放，outTimers 中的指针始终有效
-    std::vector<std::shared_ptr<TimerNode>> outTimers;
-    // delete invaild timer, get timeout timer
-    {
-      std::unique_lock<std::mutex> lock(m_waitCondMutex);
-      auto it = m_timers.begin();
-      while (it != m_timers.end()) {
-        if ((*it)->m_deleteLater) {
-          it = m_timers.erase(it);
-        } else {
-          if (curStart >= (*it)->m_expire) {
-            outTimers.push_back(*it);
+  void run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_) {
+      if (timers_.empty()) {
+        ready_.wait(lock, [this] { return stopping_ || !timers_.empty(); });
+        continue;
+      }
+      const auto now = Clock::now();
+      auto next = Clock::time_point::max();
+      std::vector<std::shared_ptr<Node>> due;
+      for (auto& item : timers_) {
+        auto& node = item.second;
+        if (now >= node->next) {
+          due.push_back(node);
+        }
+        if (node->next < next) next = node->next;
+      }
+      if (due.empty()) {
+        // No stop-only predicate: notifications for an earlier registration or
+        // cancellation must return to the loop and recompute the deadline.
+        ready_.wait_until(lock, next);
+        continue;
+      }
+      lock.unlock();
+      for (auto& node : due) {
+        bool execute;
+        {
+          std::lock_guard<std::mutex> guard(mutex_);
+          execute = !stopping_ && node->active;
+          if (execute && node->singleShot) {
+            node->active = false;
+            timers_.erase(node->id);
           }
-          it++;
+        }
+        if (execute) invoke(node->callback);
+      }
+      {
+        std::lock_guard<std::mutex> guard(mutex_);
+        const auto completed = Clock::now();
+        for (auto& node : due) {
+          if (!node->active) continue;
+          // Stay on the original phase, but skip slots missed during wakeup or
+          // callbacks. Every next deadline is strictly after completion: no
+          // catch-up burst, expired-deadline spin, or manual consume/modulo tick.
+          const auto periods = (completed - node->next) / node->interval + 1;
+          node->next += node->interval * periods;
         }
       }
+      due.clear(); // Release captures outside the lock, including single shots.
+      lock.lock();
     }
-
-    // run out timer
-    {
-      std::unique_lock<std::mutex> lock(m_outTimersMutex);
-      for (auto& item : outTimers) {
-        if (!item->m_deleteLater && item->m_cb) {
-          item->m_cb(item->m_userData);
-          item->m_expire = curStart + item->m_interval;
-        }
-        if(item->m_singleShot) {
-          stopTimer(item->m_id);
-        }
-      }
-    }
-
-    std::chrono::time_point<std::chrono::steady_clock, std::chrono::microseconds> curStop;
-    curStop = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::steady_clock::now());
-    m_consume = curStop - curStart;
+    lock.unlock();
+    stopAllTimer();
   }
 
- private:
-  std::vector<std::shared_ptr<TimerNode>> m_timers;
-  std::mutex m_outTimersMutex;
-  std::mutex m_waitCondMutex;
-  std::condition_variable m_waitCond;
-  std::atomic<bool> m_quitFlag = {false};
-  std::thread* m_timerThread = nullptr;
-  std::chrono::microseconds m_tick;
-  std::chrono::microseconds m_consume = std::chrono::microseconds(0);
-  int m_timerID = 0;
-  std::function<void()> m_onThreadStart = nullptr;
-  std::function<void()> m_onThreadStop = nullptr;
+  mutable std::mutex mutex_;
+  std::condition_variable ready_;
+  std::map<int, std::shared_ptr<Node>> timers_;
+  std::thread thread_;
+  int nextId_{0};
+  bool running_{false}, stopping_{false};
 };
 
-#endif  //_THREAD_TIMER__H_
+#endif // SIGM_SBDC_THREAD_TIMER_H
