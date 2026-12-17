@@ -3,6 +3,7 @@
 #ifndef OBSERVER_LIST_OBSERVER_LIST_INTERNAL_H_
 #define OBSERVER_LIST_OBSERVER_LIST_INTERNAL_H_
 
+#include <cstddef>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -21,7 +22,7 @@ template <class Node>
 class IntrusiveList {
  public:
   bool empty() const { return size_ == 0; }
-  size_t size() const { return size_; }
+  std::size_t size() const { return size_; }
   Node* head() const { return head_; }
 
   void Append(Node* node) {
@@ -55,7 +56,7 @@ class IntrusiveList {
  private:
   Node* head_ = nullptr;
   Node* tail_ = nullptr;
-  size_t size_ = 0;
+  std::size_t size_ = 0;
 };
 
 // 观察者列表的"轻量弱指针"：替代旧版引用计数式 base::WeakPtr。
@@ -117,7 +118,12 @@ class RawObserverAdapter {
 
   void MarkForRemoval() { observer_ = nullptr; }
   bool IsMarkedForRemoval() const { return observer_ == nullptr; }
-  bool IsEqual(const void* rhs) const { return observer_ == rhs; }
+  bool IsAlive() const { return observer_ != nullptr; }
+  bool TryMarkDangling() const { return false; }
+  // 排除已标记槽：否则 IsEqual(nullptr) 会命中 MarkForRemoval 后的空槽
+  bool IsEqual(const void* rhs) const {
+    return observer_ != nullptr && observer_ == rhs;
+  }
 
   template <class ObserverType>
   static ObserverType* Get(const RawObserverAdapter& adapter) {
@@ -135,7 +141,7 @@ class RawObserverAdapter {
 class CheckedObserverAdapter {
  public:
   explicit CheckedObserverAdapter(const CheckedObserver* observer)
-      : lifetime_(observer->lifetime_),
+      : lifetime_(observer->GetOrCreateLifetime()),
         observer_(const_cast<CheckedObserver*>(observer)) {}
 
   CheckedObserverAdapter(const CheckedObserverAdapter&) = delete;
@@ -145,30 +151,28 @@ class CheckedObserverAdapter {
 
   void MarkForRemoval() { marked_ = true; }
 
-  bool IsMarkedForRemoval() const {
-    if (!marked_) {
-      auto life = lifetime_.lock();
-      if (!life || !life->alive.load(std::memory_order_acquire)) {
-        // 观察者已析构却未注销：默认 abort；handler 裁决 kContinue 时，
-        // 将其视为已移除，迭代器会安全跳过本槽（绝不解引用死对象）
-        HandleAssert(__FILE__, __LINE__,
-                     "observer destroyed while still registered",
-                     "CheckedObserver was destructed but never removed "
-                     "from an ObserverList");
-        marked_ = true;
-      }
-    }
-    return marked_;
-  }
+  bool IsMarkedForRemoval() const { return marked_; }
 
-  bool IsEqual(const CheckedObserver* rhs) const {
-    // 排除已标记删除与悬垂槽：同地址 ABA 不会误判，迭代中移除后可立即重注册
+  bool IsAlive() const {
     if (marked_) {
       return false;
     }
     auto life = lifetime_.lock();
-    return life && life->alive.load(std::memory_order_acquire) &&
-           observer_ == rhs;
+    return life && life->alive.load(std::memory_order_acquire);
+  }
+
+  // 检查是否已悬垂；若是首次发现则先置 marked_ 再返回 true（不在此处调外部回调）
+  bool TryMarkDangling() const {
+    if (!marked_ && !IsAlive()) {
+      marked_ = true;
+      return true;
+    }
+    return false;
+  }
+
+  bool IsEqual(const CheckedObserver* rhs) const {
+    // 排除已标记删除与悬垂槽：同地址 ABA 不会误判，迭代中移除后可立即重注册
+    return IsAlive() && observer_ == rhs;
   }
 
   template <class ObserverType>
@@ -176,7 +180,10 @@ class CheckedObserverAdapter {
     static_assert(std::is_base_of<CheckedObserver, ObserverType>::value,
                   "ObserverType must derive from CheckedObserver, "
                   "or use ObserverList<T>::Unchecked");
-    OBS_CHECK(!adapter.IsMarkedForRemoval());
+    // 无论 handler 裁决如何都不得返回已析构或已移除对象指针（返回 nullptr 由调用方中止）
+    if (!adapter.IsAlive()) {
+      return nullptr;
+    }
     return static_cast<ObserverType*>(adapter.observer_);
   }
 
@@ -188,6 +195,8 @@ class CheckedObserverAdapter {
 
 // ---------------------------------------------------------------------------
 // 轻量线程绑定检查（SEQUENCE_CHECKER 的降级实现：sequence -> thread 粒度）
+// 注意：调用方必须无条件调用 CalledOnValidThread()（不能用 OBS_DCHECK 包住调用，
+// 否则 Release 下首次绑定副作用被消除）；仅断言结果本身受 OBS_DCHECK 控制。
 // ---------------------------------------------------------------------------
 class ThreadChecker {
  public:
@@ -198,10 +207,11 @@ class ThreadChecker {
   void DetachFromThread() { thread_id_ = std::thread::id(); }
 
   bool CalledOnValidThread() const {
+    const auto current = std::this_thread::get_id();
     if (thread_id_ == std::thread::id()) {
-      thread_id_ = std::this_thread::get_id();  // 首次使用绑定
+      thread_id_ = current;  // 首次使用绑定
     }
-    return thread_id_ == std::this_thread::get_id();
+    return thread_id_ == current;
   }
 
  private:

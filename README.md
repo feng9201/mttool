@@ -50,13 +50,16 @@ mttool 是一个 C++17 头文件库集合，包含以下组件：
 concepts 路径，否则降级为 SFINAE 路径，语义完全一致。详细设计文档见
 [include/observer_list/README.md](include/observer_list/README.md)。
 
-- **ObserverList** — 观察者列表：`Notify(&Observer::OnFoo, args...)` 成员函数批量通知、
-  range-for 迭代、迭代中安全增删（延迟删除 + `Compact()`）
-- **CheckedObserver** — 防悬垂观察者基类（内嵌 LifetimeToken，迭代时检测已析构观察者）
-- **ScopedObservation / ScopedMultiSourceObservation** — RAII 注册/注销，从根上消灭"忘记 Remove"
-- **Channel<Msg>** — typed EventBus：按消息结构体类型发布/订阅、强类型载荷，替代 NotificationService
-- **SetAssertHandler** — CHECK/DCHECK 断言裁决可配置（kAbort 直接终止 / kContinue 记录后继续，
-  悬垂观察者被安全跳过）
+- **ObserverList** — 观察者列表：`Notify(&Observer::OnFoo, args...)` 成员函数及可移动 callable
+  批量通知、range-for 迭代、迭代中安全增删（延迟删除 + `Compact()`）
+- **CheckedObserver / Connection** — 防悬垂观察者基类（按需延迟创建 Lifetime，支持
+  `InvalidateObserver()` 提前失效）；`Subscribe()` 返回只可移动 RAII 连接句柄，感知 Source 析构与 `Clear()`
+- **ScopedObservation / ScopedMultiSourceObservation** — RAII 注册/注销，支持连接语义、
+  异常回滚、`RemoveAll` 重入与析构期防重注册
+- **Channel<Msg>** — typed EventBus：按消息结构体类型发布/订阅、强类型载荷，替代 NotificationService；
+  回调内嵌套同频道发布采用有界 FIFO 排队
+- **SetAssertHandler** — CHECK/DCHECK 断言裁决可配置（`AssertAction::kAbort` 直接终止 /
+  `kContinue` 记录后继续，悬垂观察者被安全跳过）
 
 
 ## 构建

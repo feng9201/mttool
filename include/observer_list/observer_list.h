@@ -15,18 +15,24 @@
 #define OBSERVER_LIST_OBSERVER_LIST_H_
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <type_traits>
+#include <utility>
 #include <vector>
+
+#include "observer_list/port.h"
+#include "observer_list/observer_list_internal.h"
+#include "observer_list/observer_list_types.h"
 
 #ifdef OBS_HAS_CPP20
 #include <concepts>
 #endif
-
-#include "observer_list/observer_list_internal.h"
-#include "observer_list/port.h"
 
 namespace observer_list {
 
@@ -76,13 +82,14 @@ class ObserverList {
     explicit Iter(const ObserverList* list)
         : index_(0),
           max_index_(list->policy_ == ObserverListPolicy::kAll
-                         ? std::numeric_limits<size_t>::max()
+                         ? std::numeric_limits<std::size_t>::max()
                          : list->observers_.size()) {
       // kDisallow 时重入迭代触发 DCHECK；check_reentrancy=false 用于显式
       // 允许重入的范围（GetReentrantRange / NotifyAllowReentrancy）
-      OBS_DCHECK(!check_reentrancy ||
-                 reentrancy_policy == ObserverListReentrancy::kAllow ||
-                 list->live_iterators_.empty());
+      if constexpr (check_reentrancy &&
+                    reentrancy_policy != ObserverListReentrancy::kAllow) {
+        OBS_DCHECK(list->live_iterators_.empty());
+      }
       node_.SetList(const_cast<ObserverList*>(list));
       EnsureValidIndex();
     }
@@ -135,8 +142,13 @@ class ObserverList {
     ObserverType& operator*() const { return *GetCurrent(); }
 
     bool operator==(const Iter& other) const {
-      return (is_end() && other.is_end()) ||
-             (node_.get() == other.node_.get() && index_ == other.index_);
+      const bool lhs_end = is_end();
+      const bool rhs_end = other.is_end();
+      if (lhs_end || rhs_end) {
+        return lhs_end && rhs_end;
+      }
+      return node_.get() == other.node_.get() && index_ == other.index_ &&
+             max_index_ == other.max_index_;
     }
     bool operator!=(const Iter& other) const { return !(*this == other); }
 
@@ -144,8 +156,27 @@ class ObserverList {
     friend class ObserverList;
 
     ObserverType* GetCurrent() const {
-      return StorageAdapter::template Get<ObserverType>(
-          node_.get()->observers_[index_]);
+      ObserverList* list = node_.get();
+      if (!list || index_ >= list->observers_.size()) {
+        HandleInvalidIterator();
+      }
+      const auto& adapter = list->observers_[index_].adapter;
+      ObserverType* observer = StorageAdapter::template Get<ObserverType>(adapter);
+      if (!observer) {
+        if (adapter.TryMarkDangling()) ObserverList::ReportDanglingAssertions(1);
+        HandleInvalidIterator();
+      }
+      return observer;
+    }
+
+    // 解引用无效迭代器（列表已析构或槽已删除）没有任何安全返回值，
+    // 报告后无论断言裁决如何都终止，避免返回悬垂/空指针。
+    [[noreturn]] static void HandleInvalidIterator() {
+      internal::HandleAssert(__FILE__, __LINE__,
+                             "dereference invalidated observer iterator",
+                             "iterator points to a removed or destroyed "
+                             "observer / destroyed list");
+      std::abort();
     }
 
     void EnsureValidIndex() {
@@ -153,24 +184,45 @@ class ObserverList {
       if (!list) {
         return;
       }
-      const size_t max_index = std::min(max_index_, list->observers_.size());
-      while (index_ < max_index &&
-             list->observers_[index_].IsMarkedForRemoval()) {
-        ++index_;
+      for (;;) {
+        std::size_t dangling_reports = 0;
+        const std::size_t max_index =
+            std::min(max_index_, list->observers_.size());
+        while (index_ < max_index) {
+          const auto& slot = list->observers_[index_];
+          if (slot.adapter.TryMarkDangling()) {
+            ++dangling_reports;
+            ++index_;
+          } else if (slot.adapter.IsMarkedForRemoval()) {
+            ++index_;
+          } else {
+            break;
+          }
+        }
+        if (dangling_reports == 0) {
+          break;
+        }
+        // 在不持有任何容器元素引用且 marked_ 已更新后统一触发断言回调
+        ObserverList::ReportDanglingAssertions(dangling_reports);
+        list = node_.get();
+        if (!list) {
+          return;
+        }
       }
     }
 
-    size_t clamped_max_index() const {
+    std::size_t clamped_max_index() const {
       ObserverList* list = node_.get();
-      return std::min(max_index_, list ? list->observers_.size() : size_t{0});
+      return std::min(max_index_,
+                      list ? list->observers_.size() : std::size_t{0});
     }
 
     // 列表析构后弱链接被置空，迭代器表现为 end（不持有裸指针真值，无 UAF）
     bool is_end() const { return !node_.get() || index_ >= clamped_max_index(); }
 
     internal::WeakLinkNode<ObserverList> node_;
-    size_t index_ = 0;
-    size_t max_index_ = 0;
+    std::size_t index_ = 0;
+    std::size_t max_index_ = 0;
   };
 
   using iterator = Iter<true>;
@@ -183,11 +235,14 @@ class ObserverList {
   ObserverList& operator=(const ObserverList&) = delete;
 
   ~ObserverList() {
-    // 使所有存活迭代器失效（节点自身幂等，直接循环置空）
+    // 使所有存活迭代器及连接句柄失效
     while (!live_iterators_.empty()) {
       live_iterators_.head()->Invalidate();
     }
-    if (check_empty) {  // if constexpr：C++17 起合法，非 check_empty 实例不编译此体
+    if (control_block_) {
+      control_block_->list = nullptr;
+    }
+    if constexpr (check_empty) {
       Compact();
       OBS_ASSERT_MESSAGE(observers_.empty(),
                          "ObserverList destroyed with observers still "
@@ -200,63 +255,78 @@ class ObserverList {
   // -------------------------------------------------------------------------
 
   // 前置条件：observer 非空、未注册过。重复注册默认 abort，自定义 handler
-  // 裁决 kContinue 时忽略本次添加（与 Chromium 行为一致）
-  void AddObserver(ObserverType* observer) {
-    OBS_DCHECK(thread_checker_.CalledOnValidThread());
-    if (HasObserver(observer)) {
-      internal::HandleAssert(__FILE__, __LINE__,
-                             "observer added twice",
-                             "AddObserver called twice for the same observer");
-      return;
+  // 裁决 kContinue 时忽略本次添加（与 Chromium 行为一致）。
+  // 返回 true 表示本次实际完成注册；false 表示被拒绝（空指针或重复注册）。
+  bool AddObserver(ObserverType* observer) {
+    return AddObserverInternal(observer, nullptr);
+  }
+
+  // 返回可单独断开并自动感知列表销毁 / Clear() 的 RAII 连接句柄；
+  // 注册被拒绝时返回未连接句柄（IsConnected() == false）。
+  [[nodiscard]] Connection Subscribe(ObserverType* observer) {
+    auto control = GetOrCreateControlBlock();
+    std::uint64_t id = 0;
+    if (!AddObserverInternal(observer, &id)) {
+      return Connection();
     }
-    observers_.emplace_back(StorageAdapter(observer));
-    ++observers_count_;
+    return internal::MakeConnection(control, id);
   }
 
   // 未注册时无操作。迭代中调用：标记延迟删除，迭代结束后由 Compact() 清除
   void RemoveObserver(const ObserverType* observer) {
-    OBS_DCHECK(thread_checker_.CalledOnValidThread());
+    EnsureValidThread();
+    if (observer == nullptr) {
+      return;
+    }
     auto it = std::find_if(observers_.begin(), observers_.end(),
-                           [observer](const StorageAdapter& a) {
-                             return a.IsEqual(observer);
+                           [observer](const Slot& slot) {
+                             return slot.adapter.IsEqual(observer);
                            });
     if (it == observers_.end()) {
       return;
     }
-    if (!it->IsMarkedForRemoval()) {
+    if (!it->adapter.IsMarkedForRemoval()) {
       --observers_count_;
     }
     if (live_iterators_.empty()) {
       observers_.erase(it);
     } else {
-      it->MarkForRemoval();
+      it->adapter.MarkForRemoval();
     }
   }
 
   bool HasObserver(const ObserverType* observer) const {
+    EnsureValidThread();
     if (observer == nullptr) {
       return false;
     }
     return std::find_if(observers_.begin(), observers_.end(),
-                        [observer](const StorageAdapter& a) {
-                          return a.IsEqual(observer);
+                        [observer](const Slot& slot) {
+                          return slot.adapter.IsEqual(observer);
                         }) != observers_.end();
   }
 
   // 迭代中调用时全部标记延迟删除
   void Clear() {
+    EnsureValidThread();
     if (live_iterators_.empty()) {
       observers_.clear();
     } else {
-      for (auto& adapter : observers_) {
-        adapter.MarkForRemoval();
+      for (auto& slot : observers_) {
+        slot.adapter.MarkForRemoval();
       }
     }
     observers_count_ = 0;
   }
 
-  size_t size() const { return observers_count_; }
-  bool empty() const { return observers_count_ == 0; }
+  std::size_t size() const {
+    EnsureValidThread();
+    return observers_count_;
+  }
+  bool empty() const {
+    EnsureValidThread();
+    return observers_count_ == 0;
+  }
   bool might_have_observers() const { return !empty(); }
 
   // -------------------------------------------------------------------------
@@ -264,7 +334,7 @@ class ObserverList {
   // -------------------------------------------------------------------------
 
   const_iterator begin() const {
-    OBS_DCHECK(thread_checker_.CalledOnValidThread());
+    EnsureValidThread();
     if (observers_count_ == 0) {
       return const_iterator();  // 空列表不注册弱链接（快速路径）
     }
@@ -273,19 +343,36 @@ class ObserverList {
 
   const_iterator end() const { return const_iterator(); }
 
-  // 显式允许重入的范围适配器（kDisallow 列表的合法重入口）
-  struct ReentrantRange {
-    Iter<false> begin_iter;
-    Iter<false> end_iter;
-    Iter<false> begin() const { return begin_iter; }
-    Iter<false> end() const { return end_iter; }
+  // 显式允许重入的范围适配器（kDisallow 列表的合法重入口）：
+  // 在 begin() 时才登记活跃迭代器并取快照，未遍历时不推迟压缩且可感知列表析构。
+  class ReentrantRange {
+   public:
+    Iter<false> begin() const {
+      auto ctrl = control_.lock();
+      if (!ctrl || !ctrl->list) {
+        return Iter<false>();
+      }
+      auto* list = static_cast<const ObserverList*>(ctrl->list);
+      list->EnsureValidThread();
+      if (list->observers_count_ == 0) {
+        return Iter<false>();
+      }
+      return Iter<false>(list);
+    }
+
+    Iter<false> end() const { return Iter<false>(); }
+
+   private:
+    friend class ObserverList;
+    explicit ReentrantRange(std::weak_ptr<internal::ListControlBlock> control)
+        : control_(std::move(control)) {}
+
+    std::weak_ptr<internal::ListControlBlock> control_;
   };
 
-  ReentrantRange GetReentrantRange() {
-    if (observers_count_ == 0) {
-      return ReentrantRange{};
-    }
-    return ReentrantRange{Iter<false>(this), Iter<false>()};
+  ReentrantRange GetReentrantRange() const {
+    EnsureValidThread();
+    return ReentrantRange(GetOrCreateControlBlock());
   }
 
   // -------------------------------------------------------------------------
@@ -294,69 +381,175 @@ class ObserverList {
 
 #ifdef OBS_HAS_CPP20
   template <typename Method, typename... Args>
-    requires std::invocable<Method, ObserverType*, const Args&...>
-  void Notify(Method method, const Args&... args) {
+    requires std::invocable<Method&, ObserverType*, const Args&...>
+  void Notify(Method&& method, const Args&... args) {
     NotifyImpl(method, args...);
   }
 
   template <typename Method, typename... Args>
-    requires std::invocable<Method, ObserverType*, const Args&...>
-  void NotifyAllowReentrancy(Method method, const Args&... args) {
+    requires std::invocable<Method&, ObserverType*, const Args&...>
+  void NotifyAllowReentrancy(Method&& method, const Args&... args) {
     NotifyReentrantImpl(method, args...);
   }
 #else
   template <typename Method, typename... Args,
             typename = std::enable_if_t<
-                std::is_invocable_v<Method, ObserverType*, const Args&...>>>
-  void Notify(Method method, const Args&... args) {
+                std::is_invocable_v<Method&, ObserverType*, const Args&...>>>
+  void Notify(Method&& method, const Args&... args) {
     NotifyImpl(method, args...);
   }
 
   template <typename Method, typename... Args,
             typename = std::enable_if_t<
-                std::is_invocable_v<Method, ObserverType*, const Args&...>>>
-  void NotifyAllowReentrancy(Method method, const Args&... args) {
+                std::is_invocable_v<Method&, ObserverType*, const Args&...>>>
+  void NotifyAllowReentrancy(Method&& method, const Args&... args) {
     NotifyReentrantImpl(method, args...);
   }
 #endif
 
  private:
+  template <typename> friend class Channel;
   friend class internal::WeakLinkNode<ObserverList>;
 
+  struct Slot {
+    StorageAdapter adapter;
+    std::uint64_t id = 0;
+
+    Slot(ObserverType* observer, std::uint64_t slot_id)
+        : adapter(observer), id(slot_id) {}
+  };
+
+  bool AddObserverInternal(ObserverType* observer, std::uint64_t* out_id) {
+    EnsureValidThread();
+    OBS_CHECK(observer != nullptr);
+    if (observer == nullptr) {
+      return false;
+    }
+    if (HasObserver(observer)) {
+      internal::HandleAssert(__FILE__, __LINE__,
+                             "observer added twice",
+                             "AddObserver called twice for the same observer");
+      return false;
+    }
+    if (next_registration_id_ == 0) {
+      OBS_ASSERT_MESSAGE(false, "Registration IDs exhausted");
+      return false;
+    }
+    const std::uint64_t id = next_registration_id_++;
+    observers_.emplace_back(observer, id);
+    if (!observers_.back().adapter.IsAlive()) {
+      observers_.pop_back();
+      return false;
+    }
+    ++observers_count_;
+    if (out_id) {
+      *out_id = id;
+    }
+    return true;
+  }
+
+  static void ReportDanglingAssertions(std::size_t count) {
+    for (std::size_t i = 0; i < count; ++i) {
+      internal::HandleAssert(
+          __FILE__, __LINE__,
+          "observer destroyed while still registered",
+          "CheckedObserver was destructed but never removed "
+          "from an ObserverList");
+    }
+  }
+
+  static bool HasRegistrationThunk(const void* raw_list, std::uint64_t id) {
+    return static_cast<const ObserverList*>(raw_list)->HasRegistrationImpl(id);
+  }
+
+  static void RemoveRegistrationThunk(void* raw_list, std::uint64_t id) {
+    static_cast<ObserverList*>(raw_list)->RemoveRegistrationImpl(id);
+  }
+
+  bool HasRegistrationImpl(std::uint64_t id) const {
+    EnsureValidThread();
+    auto it = std::lower_bound(observers_.begin(), observers_.end(), id,
+        [](const Slot& slot, std::uint64_t key) { return slot.id < key; });
+    return it != observers_.end() && it->id == id && it->adapter.IsAlive();
+  }
+
+  void RemoveRegistrationImpl(std::uint64_t id) {
+    EnsureValidThread();
+    auto it = std::lower_bound(observers_.begin(), observers_.end(), id,
+        [](const Slot& slot, std::uint64_t key) { return slot.id < key; });
+    if (it == observers_.end() || it->id != id) {
+      return;
+    }
+    if (!it->adapter.IsMarkedForRemoval()) {
+      --observers_count_;
+    }
+    if (live_iterators_.empty()) {
+      observers_.erase(it);
+    } else {
+      it->adapter.MarkForRemoval();
+    }
+  }
+
+  std::shared_ptr<internal::ListControlBlock> GetOrCreateControlBlock() const {
+    if (!control_block_) {
+      auto block = std::make_shared<internal::ListControlBlock>();
+      block->list = const_cast<ObserverList*>(this);
+      block->has_registration = &HasRegistrationThunk;
+      block->remove_registration = &RemoveRegistrationThunk;
+      control_block_ = std::move(block);
+    }
+    return control_block_;
+  }
+
   template <typename Method, typename... Args>
-  void NotifyImpl(Method method, const Args&... args) {
+  void NotifyImpl(Method& method, const Args&... args) {
     for (auto& observer : *this) {
-      std::invoke(method, observer, args...);
+      std::invoke(method, std::addressof(observer), args...);
     }
   }
 
   template <typename Method, typename... Args>
-  void NotifyReentrantImpl(Method method, const Args&... args) {
+  void NotifyReentrantImpl(Method& method, const Args&... args) {
+    EnsureValidThread();
+    if (observers_count_ == 0) {
+      return;
+    }
     for (auto& observer : GetReentrantRange()) {
-      std::invoke(method, observer, args...);
+      std::invoke(method, std::addressof(observer), args...);
     }
   }
 
-  // 压缩：清除所有标记删除的槽位。C++20 用 std::erase_if，C++17 用惯用法。
-  // 悬垂观察者（kContinue 被吞断言时）在此被 IsMarkedForRemoval 自动标记清除。
-  // 结束后对账计数，修正容错路径下的漂移。
-  void Compact() {
-    auto is_removed = [](const StorageAdapter& a) {
-      return a.IsMarkedForRemoval();
-    };
-#ifdef OBS_HAS_CPP20
-    std::erase_if(observers_, is_removed);
-#else
-    observers_.erase(
-        std::remove_if(observers_.begin(), observers_.end(), is_removed),
-        observers_.end());
-#endif
-    observers_count_ = observers_.size();
+  // 始终调用以触发 ThreadChecker 首次使用绑定；结果仅在 DCHECK 构建校验
+  void EnsureValidThread() const {
+    const bool valid = thread_checker_.CalledOnValidThread();
+    (void)valid;
+    OBS_DCHECK(valid);
   }
 
-  std::vector<StorageAdapter> observers_;
+  // 按注册 ID 保序压缩。移动槽位时不调用用户代码。
+  void Compact() {
+    std::size_t dangling_reports = 0;
+    auto dest = observers_.begin();
+    for (auto it = dest; it != observers_.end(); ++it) {
+      if (it->adapter.TryMarkDangling()) {
+        ++dangling_reports;
+      } else if (!it->adapter.IsMarkedForRemoval()) {
+        if (dest != it) *dest = std::move(*it);
+        ++dest;
+      }
+    }
+    observers_.erase(dest, observers_.end());
+    observers_count_ = observers_.size();
+    if (dangling_reports > 0) {
+      ReportDanglingAssertions(dangling_reports);
+    }
+  }
+
+  std::vector<Slot> observers_;
   internal::IntrusiveList<internal::WeakLinkNode<ObserverList>> live_iterators_;
-  size_t observers_count_ = 0;
+  std::size_t observers_count_ = 0;
+  std::uint64_t next_registration_id_ = 1;
+  mutable std::shared_ptr<internal::ListControlBlock> control_block_;
   const ObserverListPolicy policy_;
   internal::ThreadChecker thread_checker_;
 };

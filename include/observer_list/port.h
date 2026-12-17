@@ -53,6 +53,21 @@ inline AssertHandler SetAssertHandler(AssertHandler handler) {
 // 断言统一入口。
 inline void HandleAssert(const char* file, int line, const char* condition,
                          const char* message) {
+  thread_local bool in_assert_handler = false;
+  if (in_assert_handler) {
+    std::fprintf(stderr,
+                 "[observer_list] Re-entrant CHECK failed: %s  (%s:%d)%s%s\n",
+                 condition, file, line, message ? "  " : "",
+                 message ? message : "");
+    std::abort();
+  }
+  struct ReentrancyGuard {
+    bool& flag;
+    ~ReentrancyGuard() { flag = false; }
+  };
+  in_assert_handler = true;
+  ReentrancyGuard guard{in_assert_handler};
+
   AssertHandler handler = AssertHandlerSlot();
   if (handler) {
     if (handler(file, line, condition, message) == AssertAction::kContinue) {
@@ -95,8 +110,12 @@ inline AssertHandler GetAssertHandler() {
 // DCHECK：Debug 构建，或显式定义 OBSERVER_LIST_ENABLE_DCHECK 时生效
 #if !defined(NDEBUG) || defined(OBSERVER_LIST_ENABLE_DCHECK)
 #  define OBS_DCHECK(cond) OBS_ASSERT_MESSAGE(cond, nullptr)
+#  define OBS_DCHECK_FAILED(msg)                                             \
+    ::observer_list::internal::HandleAssert(__FILE__, __LINE__,              \
+                                            "DCHECK failed", msg)
 #else
 #  define OBS_DCHECK(cond) ((void)0)
+#  define OBS_DCHECK_FAILED(msg) ((void)0)
 #endif
 
 #endif  // OBSERVER_LIST_PORT_H_
